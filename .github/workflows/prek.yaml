@@ -11,4 +11,4 @@ jobs:
           distribution: 'temurin'
           java-version: '25.0.5+100000002.0.LTS'
           cache: 'gradle'
-      - uses: j178/prek-action@v3.1.1
+      - uses: j178/prek-action@v3.1.2
