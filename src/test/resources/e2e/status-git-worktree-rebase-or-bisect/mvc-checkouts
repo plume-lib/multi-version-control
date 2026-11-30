@@ -1,0 +1,4 @@
+GITREPOS: ${HOME}/remote.git
+~/proj
+~/proj-branch-bisected
+~/proj-branch-rebased

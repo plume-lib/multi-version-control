@@ -1,0 +1,3 @@
+unpushed commits: ${HOME}/proj-branch-bisected (branch bisected)
+UU ${HOME}/proj-branch-rebased/file.txt
+unpushed commits: ${HOME}/proj-branch-rebased (branch rebased)

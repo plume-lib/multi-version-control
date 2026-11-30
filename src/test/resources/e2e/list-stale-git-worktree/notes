@@ -1,0 +1,4 @@
+A listed linked worktree (created by "git worktree add") whose .git file names a git directory
+that does not exist aborts reading the file, as a listed directory that lacks a .git subdirectory
+does.  No clones at all are listed:  the program discards the whole configuration rather than
+acting on a partially read one.

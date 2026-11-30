@@ -1,0 +1,3 @@
+During a rebase or bisect, a linked worktree's HEAD is detached, but git considers the branch that
+the rebase or bisect started from to be checked out in that worktree.  So, "status" reports that
+branch for that worktree, not for the main working tree.

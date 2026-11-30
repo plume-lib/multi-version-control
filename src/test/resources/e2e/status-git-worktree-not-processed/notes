@@ -1,0 +1,2 @@
+Branch "a" is checked out in a linked worktree (created by "git worktree add") that the program
+does not process, so "status" reports the branch for the main working tree, which it does process.

@@ -1,0 +1,2 @@
+--search-prefix skips a submodule, whose .git is a file rather than a directory, because a
+submodule's changes are part of its superproject's.

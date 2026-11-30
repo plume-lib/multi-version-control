@@ -1,0 +1,4 @@
+The repository is bare, so it has no main working tree that the program could process.  "status"
+reports each branch that is checked out in a linked worktree (created by "git worktree add") for
+that worktree.  It reports branch "b", which is checked out nowhere, for only the first processed
+worktree in the order that "git worktree list" outputs them, which is wt-a.

@@ -1,0 +1,4 @@
+A main working tree and a linked worktree (created by "git worktree add") share their local
+branches.  "status" reports each unpushed branch for only one working tree:  branch "a" for the
+worktree where it is checked out, and branch "b", which is checked out nowhere, for the main
+working tree.

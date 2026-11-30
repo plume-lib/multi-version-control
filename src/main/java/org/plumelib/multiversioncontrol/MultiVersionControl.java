@@ -21,9 +21,11 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.commons.exec.CommandLine;
@@ -120,6 +122,15 @@ import org.tmatesoft.svn.core.wc.SVNWCClient;
  * changes are in a landing branch, as after the pull request has been squash-merged with commits
  * that the clone never fetched. Determining whether changes are in a landing branch requires Git
  * 2.40 or later.
+ *
+ * <p>A linked worktree (created by {@code git worktree add}) is a clone too, as is a clone made by
+ * {@code git clone --separate-git-dir}; the {@code .git} of each is a file rather than a directory.
+ * Searching (with {@code --search} or {@code --search-prefix}) finds them, but it does not find a
+ * submodule, whose changes are part of its superproject's. All the working trees of a repository
+ * share its local branches, and "status" reports a branch for only one of them: the working tree
+ * where the branch is checked out, or else the main working tree. If this program does not process
+ * that working tree, then "status" reports the branch for the first working tree of the repository
+ * that it does process.
  *
  * <p>For a git clone, "pull" fetches pull-request heads (such as GitHub's {@code refs/pull/N/head},
  * which GitHub keeps even after a pull request's branch has been deleted) into {@code
@@ -808,7 +819,15 @@ public class MultiVersionControl {
           assert module != null : "No module for CVS checkout at: " + directory;
         }
         case GIT -> {
-          assertSubdirExists(directory, ".git");
+          // In a linked worktree (created by `git worktree add`) or a submodule, .git is a file
+          // rather than a directory.
+          File dotGit = new File(directory, ".git");
+          if (!dotGit.isFile()) {
+            assertSubdirExists(directory, ".git");
+          } else if (gitDirOfGitFile(dotGit) == null) {
+            throw new DirectoryDoesNotExist(
+                String.format("File %s does not name an existing git directory%n", dotGit));
+          }
           assert module == null;
         }
         case HG -> {
@@ -1018,6 +1037,9 @@ public class MultiVersionControl {
                     dirParent, dir));
           }
           for (File sibling : siblings) {
+            if (currentType == RepoType.GIT && isGitSubmodule(sibling)) {
+              continue;
+            }
             try {
               fileCheckouts.add(new Checkout(currentType, sibling, root, module));
             } catch (DirectoryDoesNotExist e) {
@@ -1096,6 +1118,15 @@ public class MultiVersionControl {
         System.out.println("findCheckouts: ignoring " + dir);
       }
       return;
+    }
+
+    // The search below visits only directories, so it does not find a .git file.
+    if (isGitCloneWithGitFile(dir)) {
+      try {
+        checkouts.add(dirToCheckoutGit(new File(dir, ".git"), dir));
+      } catch (DirectoryDoesNotExist e) {
+        throw new Error("This can't happen", e);
+      }
     }
 
     String dirName = dir.getName();
@@ -1250,11 +1281,108 @@ public class MultiVersionControl {
   }
 
   /**
-   * Given a directory named {@code .git}, create a corresponding Checkout object for its parent.
+   * Returns true if the given directory is a git clone whose {@code .git} is a file, rather than a
+   * directory, that names an existing git directory (see {@link #gitDirOfGitFile}), and the clone
+   * is not a submodule. Such a clone is a linked worktree (created by {@code git worktree add}) or
+   * a clone made by {@code git clone --separate-git-dir}.
    *
-   * @param gitDir a {@code .git} directory
+   * @param dir a directory
+   * @return true if {@code dir} is a git clone, other than a submodule, whose {@code .git} is a
+   *     file
+   */
+  static boolean isGitCloneWithGitFile(File dir) {
+    File gitDir = gitDirOfGitFile(new File(dir, ".git"));
+    return gitDir != null && !isSubmoduleGitDir(gitDir);
+  }
+
+  /**
+   * Returns true if the given directory is a git submodule: its {@code .git} is a file, rather than
+   * a directory, that names the submodule's git directory.
+   *
+   * @param dir a directory
+   * @return true if {@code dir} is a git submodule
+   */
+  static boolean isGitSubmodule(File dir) {
+    File gitDir = gitDirOfGitFile(new File(dir, ".git"));
+    return gitDir != null && isSubmoduleGitDir(gitDir);
+  }
+
+  /**
+   * Returns true if the given git directory is a submodule's, such as {@code
+   * /home/me/myproject/.git/modules/sub}. Unlike the git directory of a linked worktree or of a
+   * clone made by {@code git clone --separate-git-dir}, a submodule's git directory sets {@code
+   * core.worktree} in its {@code config} file, to name the submodule's working tree.
+   *
+   * @param gitDir a git directory
+   * @return true if {@code gitDir} is the git directory of a submodule
+   */
+  static boolean isSubmoduleGitDir(File gitDir) {
+    // The git directory of a linked worktree contains a commondir file, which names the directory
+    // that holds the repository's config file, objects, and branches.
+    if (new File(gitDir, "commondir").isFile()) {
+      return false;
+    }
+    List<String> configLines;
+    try {
+      configLines = Files.readAllLines(new File(gitDir, "config").toPath(), UTF_8);
+    } catch (IOException e) {
+      return false;
+    }
+    // Section names and variable names in git's configuration are case-insensitive.
+    boolean inCoreSection = false;
+    for (String line : configLines) {
+      String trimmed = line.trim().toLowerCase(Locale.ROOT);
+      if (trimmed.startsWith("[")) {
+        inCoreSection = trimmed.startsWith("[core]");
+      } else if (inCoreSection && CORE_WORKTREE_LINE.matcher(trimmed).lookingAt()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Matches a line of git's configuration, in lower case, that sets {@code core.worktree}. */
+  private static final Pattern CORE_WORKTREE_LINE = Pattern.compile("worktree\\s*=");
+
+  /**
+   * Returns the git directory that the given {@code .git} file names. The {@code .git} of a linked
+   * worktree (created by {@code git worktree add}), of a clone made by {@code git clone
+   * --separate-git-dir}, or of a submodule is a file, rather than a directory. Its contents are
+   * such as {@code gitdir: /home/me/myproject/.git/worktrees/feature}.
+   *
+   * @param dotGitFile a file named {@code .git}
+   * @return the git directory that {@code dotGitFile} names, or null if {@code dotGitFile} is not a
+   *     readable file that names an existing directory
+   */
+  static @Nullable File gitDirOfGitFile(File dotGitFile) {
+    if (!dotGitFile.isFile()) {
+      return null;
+    }
+    String firstLine;
+    try {
+      firstLine = Files.readString(dotGitFile.toPath(), UTF_8).lines().findFirst().orElse("");
+    } catch (IOException e) {
+      return null;
+    }
+    String prefix = "gitdir: ";
+    if (!firstLine.startsWith(prefix)) {
+      return null;
+    }
+    File gitDir = new File(firstLine.substring(prefix.length()));
+    // "git worktree add --relative-paths" writes a path that is relative to the .git file.
+    if (!gitDir.isAbsolute()) {
+      gitDir = new File(dotGitFile.getParentFile(), gitDir.getPath());
+    }
+    return gitDir.isDirectory() ? gitDir : null;
+  }
+
+  /**
+   * Given a directory named {@code .git}, or the {@code .git} file of a linked worktree, create a
+   * corresponding Checkout object for its parent.
+   *
+   * @param gitDir a {@code .git} directory, or the {@code .git} file of a linked worktree
    * @param parentDir its parent
-   * @return a Checkout for the {@code .git} directory
+   * @return a Checkout for the parent of {@code gitDir}
    * @throws DirectoryDoesNotExist if the directory does not exist
    */
   static Checkout dirToCheckoutGit(File gitDir, File parentDir) throws DirectoryDoesNotExist {
@@ -1509,6 +1637,19 @@ public class MultiVersionControl {
     // isn't possible.  I have to send it to a file.
     // I can't just use the InputStream directly, because if the process is
     // killed because of a timeout, the stream is inaccessible.
+
+    gitWorktreesCache.clear();
+    // The git repositories whose pull-request heads have been fetched, as their common directories
+    // (see gitCommonDir).  The working trees of a repository share its pull-request heads.
+    Set<String> gitReposWithFetchedPullRequestHeads = new HashSet<>();
+
+    // The canonical paths of the git clones that exist, such as "/home/me/myproject".
+    Set<String> gitClonePaths = new HashSet<>();
+    for (Checkout c : checkouts) {
+      if (c.repoType == RepoType.GIT && c.directory.isDirectory()) {
+        gitClonePaths.add(c.canonicalDirectory);
+      }
+    }
 
     CLONELOOP:
     for (Checkout c : checkouts) {
@@ -2022,11 +2163,15 @@ public class MultiVersionControl {
       }
       // If a remote did not respond or could not be reached, then the user has already been told
       // so, and fetching the pull-request heads would contact the remote and fail again.
-      if (fetchGitPullRequestHeads && !remoteUnreachable) {
+      if (fetchGitPullRequestHeads
+          && !remoteUnreachable
+          && gitReposWithFetchedPullRequestHeads.add(
+              Objects.requireNonNullElse(gitCommonDir(dir), c.canonicalDirectory))) {
         fetchGitPullRequestHeads(dir);
       }
       if (checkUnpushedGitChanges) {
-        List<String> unpushedBranches = unpushedGitBranches(dir);
+        List<String> unpushedBranches =
+            unpushedGitBranches(dir, c.canonicalDirectory, gitClonePaths);
         if (unpushedBranches == null) {
           // git failed, so this program cannot tell whether there are unpushed commits.
           System.out.println("unpushed commits: " + dir);
@@ -2332,11 +2477,18 @@ public class MultiVersionControl {
    * branch tracks (see {@link #isInGitBranches}). If git fails, reports the failure, and if it
    * fails while examining one branch, includes that branch in the result.
    *
+   * <p>The result omits each branch that belongs to a different working tree of the clone's
+   * repository, as {@link #isGitBranchOfWorktree} defines it.
+   *
    * @param dir a directory containing a git clone
+   * @param canonicalDir the canonical path of {@code dir}
+   * @param gitClonePaths the canonical paths of the git clones that this program processes, such as
+   *     {@code /home/me/myproject}; includes {@code canonicalDir}
    * @return the names of the local branches that have changes that are on no remote, or null if git
    *     fails before examining any branch
    */
-  private @Nullable List<String> unpushedGitBranches(File dir) {
+  private @Nullable List<String> unpushedGitBranches(
+      File dir, String canonicalDir, Set<String> gitClonePaths) {
     List<String> revList = new ArrayList<>(List.of("rev-list", "--branches", "--not", "--remotes"));
     revList.addAll(gitArg);
     // If git fails, then gitOutput reports the problem.
@@ -2387,10 +2539,12 @@ public class MultiVersionControl {
       return null;
     }
     trackedBranchCommits.removeAll(mainBranchCommits);
+    Predicate<String> isBranchOfWorktree = isGitBranchOfWorktree(dir, canonicalDir, gitClonePaths);
     // Maps each examined branch head commit to true if its changes are on no remote.
     Map<String, Boolean> commitIsUnpushed = new HashMap<>();
     for (GitBranch branch : branches) {
       if (unpushedCommits.contains(branch.commit())
+          && isBranchOfWorktree.test(branch.name())
           && commitIsUnpushed.computeIfAbsent(
               branch.commit(),
               commit ->
@@ -2400,6 +2554,215 @@ public class MultiVersionControl {
       }
     }
     return result;
+  }
+
+  /**
+   * Returns a predicate that is true for the name of each local branch, such as {@code feature/x},
+   * that belongs to the given git working tree. All the working trees of a repository (its main
+   * working tree and each linked worktree that {@code git worktree add} creates) share the
+   * repository's local branches. So that "status" reports each branch for only one of them, a
+   * branch belongs to the working tree where it is checked out, or to the main working tree if it
+   * is checked out in none. As for git, a branch is checked out in a working tree where a rebase or
+   * bisect that started from the branch is in progress, although that working tree's HEAD is
+   * detached. If this program does not process that working tree, then the branch instead belongs
+   * to the first working tree that this program processes, in the order that {@code git worktree
+   * list} outputs them. If the repository has only one working tree, or if git fails, the predicate
+   * is true for every branch.
+   *
+   * @param dir a directory containing a git working tree
+   * @param canonicalDir the canonical path of {@code dir}
+   * @param gitClonePaths the canonical paths of the git clones that this program processes, such as
+   *     {@code /home/me/myproject}; includes {@code canonicalDir}
+   * @return a predicate that is true for the name of each local branch that belongs to {@code dir}
+   */
+  private Predicate<String> isGitBranchOfWorktree(
+      File dir, String canonicalDir, Set<String> gitClonePaths) {
+    GitWorktrees gitWorktrees = gitWorktrees(dir);
+    if (gitWorktrees == null) {
+      return branch -> true;
+    }
+    List<String> worktrees = gitWorktrees.worktrees();
+    Map<String, String> branchWorktrees = gitWorktrees.branchWorktrees();
+    if (worktrees.size() <= 1) {
+      return branch -> true;
+    }
+    String firstProcessed = canonicalDir;
+    for (String worktree : worktrees) {
+      if (gitClonePaths.contains(worktree)) {
+        firstProcessed = worktree;
+        break;
+      }
+    }
+    String defaultOwner = firstProcessed;
+    return branch -> {
+      String owner = branchWorktrees.getOrDefault(branch, worktrees.get(0));
+      return (gitClonePaths.contains(owner) ? owner : defaultOwner).equals(canonicalDir);
+    };
+  }
+
+  /**
+   * The working trees of a git repository: its main working tree and each linked worktree that
+   * {@code git worktree add} creates.
+   *
+   * @param worktrees the canonical paths of the working trees, such as {@code /home/me/myproject},
+   *     main working tree first
+   * @param branchWorktrees maps each local branch that is checked out, such as {@code feature/x},
+   *     to the canonical path of its working tree. As for git, a branch is checked out in a working
+   *     tree where a rebase or bisect that started from the branch is in progress.
+   */
+  static record GitWorktrees(List<String> worktrees, Map<String, String> branchWorktrees) {}
+
+  /**
+   * Caches {@link #gitWorktrees}. Maps the common directory of a git repository (see {@link
+   * #gitCommonDir}) to the repository's working trees.
+   */
+  private final @Modifiable Map<String, GitWorktrees> gitWorktreesCache = new HashMap<>();
+
+  /**
+   * Returns the working trees of the git repository of the given working tree. All the working
+   * trees of a repository share the result, so this runs git only once per repository.
+   *
+   * @param dir a directory containing a git working tree
+   * @return the working trees of {@code dir}'s repository, or null if git fails
+   */
+  private @Nullable GitWorktrees gitWorktrees(File dir) {
+    String commonDir = gitCommonDir(dir);
+    if (commonDir != null) {
+      GitWorktrees cached = gitWorktreesCache.get(commonDir);
+      if (cached != null) {
+        return cached;
+      }
+    }
+    // If git fails, then gitOutput reports the problem.
+    String worktreeList = gitOutput(dir, "worktree", "list", "--porcelain");
+    if (worktreeList == null) {
+      return null;
+    }
+    List<String> worktrees = new ArrayList<>();
+    Map<String, String> branchWorktrees = new HashMap<>();
+    for (String line : worktreeList.lines().toList()) {
+      if (line.startsWith("worktree ")) {
+        worktrees.add(canonicalPath(line.substring("worktree ".length())));
+      } else if (line.startsWith("branch refs/heads/") && !worktrees.isEmpty()) {
+        branchWorktrees.put(
+            line.substring("branch refs/heads/".length()), worktrees.get(worktrees.size() - 1));
+      } else if (line.equals("detached") && !worktrees.isEmpty()) {
+        String worktree = worktrees.get(worktrees.size() - 1);
+        String branch = rebasedOrBisectedGitBranch(new File(worktree));
+        if (branch != null) {
+          branchWorktrees.put(branch, worktree);
+        }
+      }
+    }
+    GitWorktrees result = new GitWorktrees(worktrees, branchWorktrees);
+    if (commonDir != null) {
+      gitWorktreesCache.put(commonDir, result);
+    }
+    return result;
+  }
+
+  /**
+   * Returns the canonical path of the common directory of the git repository whose working tree is
+   * the given directory, such as {@code /home/me/myproject/.git}. The common directory holds the
+   * repository's configuration, objects, and branches, and all the working trees of the repository
+   * share it.
+   *
+   * @param dir a directory containing a git working tree
+   * @return the canonical path of the common directory of {@code dir}'s repository, or null if
+   *     {@code dir} contains neither a {@code .git} directory nor a {@code .git} file that names an
+   *     existing git directory
+   */
+  static @Nullable String gitCommonDir(File dir) {
+    File dotGit = new File(dir, ".git");
+    File gitDir = dotGit.isDirectory() ? dotGit : gitDirOfGitFile(dotGit);
+    if (gitDir == null) {
+      return null;
+    }
+    // The git directory of a linked worktree contains a commondir file, which names the common
+    // directory, often by a path such as "../.." that is relative to the git directory.
+    File commondirFile = new File(gitDir, "commondir");
+    if (commondirFile.isFile()) {
+      String commondir;
+      try {
+        commondir = Files.readString(commondirFile.toPath(), UTF_8).trim();
+      } catch (IOException e) {
+        return null;
+      }
+      File commonDir = new File(commondir);
+      gitDir = commonDir.isAbsolute() ? commonDir : new File(gitDir, commondir);
+    }
+    return canonicalPath(gitDir.getPath());
+  }
+
+  /**
+   * Returns the local branch, such as {@code feature/x}, that a rebase or bisect in progress in the
+   * given git working tree started from. During a rebase or bisect, the working tree's HEAD is
+   * detached, but git considers that branch to be checked out there.
+   *
+   * @param worktree a directory containing a git working tree whose HEAD is detached
+   * @return the branch that the rebase or bisect in progress in {@code worktree} started from, or
+   *     null if no rebase or bisect that started from a branch is in progress there
+   */
+  private @Nullable String rebasedOrBisectedGitBranch(File worktree) {
+    if (!worktree.isDirectory()) {
+      return null;
+    }
+    // If git fails, then gitOutput reports the problem.
+    String paths =
+        gitOutput(
+            worktree,
+            "rev-parse",
+            "--git-path",
+            "rebase-merge/head-name",
+            "--git-path",
+            "rebase-apply/head-name",
+            "--git-path",
+            "BISECT_START");
+    if (paths == null) {
+      return null;
+    }
+    for (String path : paths.lines().toList()) {
+      File file = new File(path);
+      // git outputs a path, such as ".git/BISECT_START", that is relative to the directory where
+      // git runs.
+      if (!file.isAbsolute()) {
+        file = new File(worktree, path);
+      }
+      String contents;
+      try {
+        contents = Files.readString(file.toPath(), UTF_8).trim();
+      } catch (IOException e) {
+        // No rebase or bisect of this kind is in progress.
+        continue;
+      }
+      // A rebase's head-name file contains a ref such as "refs/heads/feature/x", or "detached HEAD"
+      // if the rebase started from a detached HEAD.  BISECT_START contains a branch name such as
+      // "feature/x", or a commit id if the bisect started from a detached HEAD.
+      if (file.getName().equals("BISECT_START")) {
+        if (!contents.isEmpty()) {
+          return contents;
+        }
+      } else if (contents.startsWith("refs/heads/")) {
+        return contents.substring("refs/heads/".length());
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Returns the canonical form of the given path, or its absolute form if the file system cannot be
+   * queried.
+   *
+   * @param path a path to a file, such as {@code /home/me/../me/myproject}
+   * @return the canonical form of the path, such as {@code /home/me/myproject}
+   */
+  private static String canonicalPath(String path) {
+    File file = new File(path);
+    try {
+      return file.getCanonicalPath();
+    } catch (IOException e) {
+      return file.getAbsolutePath();
+    }
   }
 
   /**

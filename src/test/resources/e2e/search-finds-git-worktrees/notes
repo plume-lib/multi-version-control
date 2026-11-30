@@ -1,0 +1,3 @@
+Searching finds a linked worktree (created by "git worktree add"), whose .git is a file rather than
+a directory.  It does not report a submodule, whose .git is also a file, because a submodule's
+changes are part of its superproject.
