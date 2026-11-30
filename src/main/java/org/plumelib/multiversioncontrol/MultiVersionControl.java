@@ -122,11 +122,12 @@ import org.tmatesoft.svn.core.wc.SVNWCClient;
  * that the clone never fetched. Determining whether changes are in a landing branch requires Git
  * 2.40 or later.
  *
- * <p>A linked worktree (created by {@code git worktree add}) is a clone too. All the working trees
- * of a repository share its local branches, and "status" reports a branch for only one of them: the
- * working tree where the branch is checked out, or else the main working tree. If this program does
- * not process that working tree, then "status" reports the branch for the first working tree of the
- * repository that it does process.
+ * <p>A linked worktree (created by {@code git worktree add}) is a clone too, and searching finds
+ * it. Searching does not find a submodule, whose changes are part of its superproject's. All the
+ * working trees of a repository share its local branches, and "status" reports a branch for only
+ * one of them: the working tree where the branch is checked out, or else the main working tree. If
+ * this program does not process that working tree, then "status" reports the branch for the first
+ * working tree of the repository that it does process.
  *
  * <p>For a git clone, "pull" fetches pull-request heads (such as GitHub's {@code refs/pull/N/head},
  * which GitHub keeps even after a pull request's branch has been deleted) into {@code
@@ -1109,6 +1110,15 @@ public class MultiVersionControl {
       return;
     }
 
+    // The search below visits only directories, so it does not find a linked worktree's .git file.
+    if (isLinkedGitWorktree(dir)) {
+      try {
+        checkouts.add(dirToCheckoutGit(new File(dir, ".git"), dir));
+      } catch (DirectoryDoesNotExist e) {
+        throw new Error("This can't happen", e);
+      }
+    }
+
     String dirName = dir.getName();
     File parent = dir.getParentFile();
     if (parent != null) {
@@ -1261,11 +1271,45 @@ public class MultiVersionControl {
   }
 
   /**
-   * Given a directory named {@code .git}, create a corresponding Checkout object for its parent.
+   * Returns true if the given directory is a linked worktree (created by {@code git worktree add}).
+   * Its {@code .git} is a file such as {@code gitdir: /home/me/myproject/.git/worktrees/feature},
+   * which names its git directory. The {@code .git} of a submodule is also such a file, but only
+   * the git directory of a linked worktree contains a {@code commondir} file, which names the
+   * directory that holds the repository's objects and branches.
    *
-   * @param gitDir a {@code .git} directory
+   * @param dir a directory
+   * @return true if {@code dir} is a linked worktree
+   */
+  static boolean isLinkedGitWorktree(File dir) {
+    File dotGit = new File(dir, ".git");
+    if (!dotGit.isFile()) {
+      return false;
+    }
+    String firstLine;
+    try {
+      firstLine = Files.readString(dotGit.toPath(), UTF_8).lines().findFirst().orElse("");
+    } catch (IOException e) {
+      return false;
+    }
+    String prefix = "gitdir: ";
+    if (!firstLine.startsWith(prefix)) {
+      return false;
+    }
+    File gitDir = new File(firstLine.substring(prefix.length()));
+    // "git worktree add --relative-paths" writes a path that is relative to the worktree.
+    if (!gitDir.isAbsolute()) {
+      gitDir = new File(dir, gitDir.getPath());
+    }
+    return new File(gitDir, "commondir").isFile();
+  }
+
+  /**
+   * Given a directory named {@code .git}, or the {@code .git} file of a linked worktree, create a
+   * corresponding Checkout object for its parent.
+   *
+   * @param gitDir a {@code .git} directory, or the {@code .git} file of a linked worktree
    * @param parentDir its parent
-   * @return a Checkout for the {@code .git} directory
+   * @return a Checkout for the parent of {@code gitDir}
    * @throws DirectoryDoesNotExist if the directory does not exist
    */
   static Checkout dirToCheckoutGit(File gitDir, File parentDir) throws DirectoryDoesNotExist {
