@@ -1,0 +1,2 @@
+GIT ${HOME}/proj ${HOME}/remote.git null
+GIT ${HOME}/proj-branch-feature ${HOME}/remote.git null

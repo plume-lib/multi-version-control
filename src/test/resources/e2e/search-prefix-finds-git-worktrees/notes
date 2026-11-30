@@ -1,0 +1,2 @@
+--search-prefix finds a linked worktree (created by "git worktree add"), whose .git is a file
+rather than a directory.

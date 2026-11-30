@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.commons.exec.CommandLine;
@@ -120,6 +121,12 @@ import org.tmatesoft.svn.core.wc.SVNWCClient;
  * changes are in a landing branch, as after the pull request has been squash-merged with commits
  * that the clone never fetched. Determining whether changes are in a landing branch requires Git
  * 2.40 or later.
+ *
+ * <p>A linked worktree (created by {@code git worktree add}) is a clone too. All the working trees
+ * of a repository share its local branches, and "status" reports a branch for only one of them: the
+ * working tree where the branch is checked out, or else the main working tree. If this program does
+ * not process that working tree, then "status" reports the branch for the first working tree of the
+ * repository that it does process.
  *
  * <p>For a git clone, "pull" fetches pull-request heads (such as GitHub's {@code refs/pull/N/head},
  * which GitHub keeps even after a pull request's branch has been deleted) into {@code
@@ -808,7 +815,11 @@ public class MultiVersionControl {
           assert module != null : "No module for CVS checkout at: " + directory;
         }
         case GIT -> {
-          assertSubdirExists(directory, ".git");
+          // In a linked worktree (created by `git worktree add`) or a submodule, .git is a file
+          // rather than a directory.
+          if (!new File(directory, ".git").isFile()) {
+            assertSubdirExists(directory, ".git");
+          }
           assert module == null;
         }
         case HG -> {
@@ -1510,6 +1521,14 @@ public class MultiVersionControl {
     // I can't just use the InputStream directly, because if the process is
     // killed because of a timeout, the stream is inaccessible.
 
+    // The canonical paths of the git clones that exist, such as "/home/me/myproject".
+    Set<String> gitDirs = new HashSet<>();
+    for (Checkout c : checkouts) {
+      if (c.repoType == RepoType.GIT && c.directory.isDirectory()) {
+        gitDirs.add(c.canonicalDirectory);
+      }
+    }
+
     CLONELOOP:
     for (Checkout c : checkouts) {
       if (debug) {
@@ -2026,7 +2045,7 @@ public class MultiVersionControl {
         fetchGitPullRequestHeads(dir);
       }
       if (checkUnpushedGitChanges) {
-        List<String> unpushedBranches = unpushedGitBranches(dir);
+        List<String> unpushedBranches = unpushedGitBranches(dir, c.canonicalDirectory, gitDirs);
         if (unpushedBranches == null) {
           // git failed, so this program cannot tell whether there are unpushed commits.
           System.out.println("unpushed commits: " + dir);
@@ -2332,11 +2351,18 @@ public class MultiVersionControl {
    * branch tracks (see {@link #isInGitBranches}). If git fails, reports the failure, and if it
    * fails while examining one branch, includes that branch in the result.
    *
+   * <p>The result omits each branch that belongs to a different working tree of the clone's
+   * repository, as {@link #isGitBranchOfWorktree} defines it.
+   *
    * @param dir a directory containing a git clone
+   * @param canonicalDir the canonical path of {@code dir}
+   * @param gitDirs the canonical paths of the git clones that this program processes, such as
+   *     {@code /home/me/myproject}; includes {@code canonicalDir}
    * @return the names of the local branches that have changes that are on no remote, or null if git
    *     fails before examining any branch
    */
-  private @Nullable List<String> unpushedGitBranches(File dir) {
+  private @Nullable List<String> unpushedGitBranches(
+      File dir, String canonicalDir, Set<String> gitDirs) {
     List<String> revList = new ArrayList<>(List.of("rev-list", "--branches", "--not", "--remotes"));
     revList.addAll(gitArg);
     // If git fails, then gitOutput reports the problem.
@@ -2387,10 +2413,12 @@ public class MultiVersionControl {
       return null;
     }
     trackedBranchCommits.removeAll(mainBranchCommits);
+    Predicate<String> isBranchOfWorktree = isGitBranchOfWorktree(dir, canonicalDir, gitDirs);
     // Maps each examined branch head commit to true if its changes are on no remote.
     Map<String, Boolean> commitIsUnpushed = new HashMap<>();
     for (GitBranch branch : branches) {
       if (unpushedCommits.contains(branch.commit())
+          && isBranchOfWorktree.test(branch.name())
           && commitIsUnpushed.computeIfAbsent(
               branch.commit(),
               commit ->
@@ -2400,6 +2428,75 @@ public class MultiVersionControl {
       }
     }
     return result;
+  }
+
+  /**
+   * Returns a predicate that is true for the name of each local branch, such as {@code feature/x},
+   * that belongs to the given git working tree. All the working trees of a repository (its main
+   * working tree and each linked worktree that {@code git worktree add} creates) share the
+   * repository's local branches. So that "status" reports each branch for only one of them, a
+   * branch belongs to the working tree where it is checked out, or to the main working tree if it
+   * is checked out in none. If this program does not process that working tree, then the branch
+   * instead belongs to the first working tree that this program processes, in the order that {@code
+   * git worktree list} outputs them. If the repository has only one working tree, or if git fails,
+   * the predicate is true for every branch.
+   *
+   * @param dir a directory containing a git working tree
+   * @param canonicalDir the canonical path of {@code dir}
+   * @param gitDirs the canonical paths of the git clones that this program processes, such as
+   *     {@code /home/me/myproject}; includes {@code canonicalDir}
+   * @return a predicate that is true for the name of each local branch that belongs to {@code dir}
+   */
+  private Predicate<String> isGitBranchOfWorktree(
+      File dir, String canonicalDir, Set<String> gitDirs) {
+    // If git fails, then gitOutput reports the problem.
+    String worktreeList = gitOutput(dir, "worktree", "list", "--porcelain");
+    if (worktreeList == null) {
+      return branch -> true;
+    }
+    // The canonical paths of the working trees, main working tree first.
+    List<String> worktrees = new ArrayList<>();
+    // Maps each checked-out branch to the canonical path of its working tree.
+    Map<String, String> branchWorktrees = new HashMap<>();
+    for (String line : worktreeList.lines().toList()) {
+      if (line.startsWith("worktree ")) {
+        worktrees.add(canonicalPath(line.substring("worktree ".length())));
+      } else if (line.startsWith("branch refs/heads/") && !worktrees.isEmpty()) {
+        branchWorktrees.put(
+            line.substring("branch refs/heads/".length()), worktrees.get(worktrees.size() - 1));
+      }
+    }
+    if (worktrees.size() <= 1) {
+      return branch -> true;
+    }
+    String firstProcessed = canonicalDir;
+    for (String worktree : worktrees) {
+      if (gitDirs.contains(worktree)) {
+        firstProcessed = worktree;
+        break;
+      }
+    }
+    String defaultOwner = firstProcessed;
+    return branch -> {
+      String owner = branchWorktrees.getOrDefault(branch, worktrees.get(0));
+      return (gitDirs.contains(owner) ? owner : defaultOwner).equals(canonicalDir);
+    };
+  }
+
+  /**
+   * Returns the canonical form of the given path, or its absolute form if the file system cannot be
+   * queried.
+   *
+   * @param path a path to a file, such as {@code /home/me/../me/myproject}
+   * @return the canonical form of the path, such as {@code /home/me/myproject}
+   */
+  private static String canonicalPath(String path) {
+    File file = new File(path);
+    try {
+      return file.getCanonicalPath();
+    } catch (IOException e) {
+      return file.getAbsolutePath();
+    }
   }
 
   /**
