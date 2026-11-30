@@ -1,0 +1,2 @@
+--search-prefix skips a directory whose .git file names a git directory that does not exist, as for
+a linked worktree (created by "git worktree add") whose repository no longer records it.
