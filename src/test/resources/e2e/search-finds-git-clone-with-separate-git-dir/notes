@@ -1,0 +1,2 @@
+Searching finds a clone made by "git clone --separate-git-dir", whose .git is a file rather than a
+directory.
